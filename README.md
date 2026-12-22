@@ -31,7 +31,10 @@ Turn your **Windows laptop speakers, paired Bluetooth speakers, HDMI TV, and And
 2. Pair any Bluetooth speaker(s) you want to drive from your PC in **Windows Settings → Bluetooth & devices**.
 3. Double-click **`windows-host\start-windows.bat`** (or run `python server.py` inside `windows-host/`).
 4. Your browser opens **`http://localhost:8765`** — the **Sonora Local Studio Console**.
-5. In the top bar, choose **Windows System Audio (WASAPI Loopback)** to capture Spotify, YouTube, or any playing song (or use **Built-in Spatial Demo Track** to test immediately).
+5. **Play Spotify or YouTube Music:**
+   - **YouTube Music / Spotify Web (Recommended — works on every PC with zero drivers):** Open `music.youtube.com` or `open.spotify.com` in Chrome/Edge, then in Sonora Studio click **Capture YouTube / Spotify Tab**, select that browser tab, and check **"Also share tab audio"**. Watch the **INPUT** meter turn green!
+   - **Spotify Desktop App / VLC / Games:** Click **Capture Windows System Audio** (and pick your active Windows playback device from the dropdown if needed).
+   - **Downloaded Songs:** Click **Play MP3 / WAV File** to play any local audio file straight into the surround mix.
 6. Under **Windows Local Outputs**, click **Add** next to your Laptop Speaker, Bluetooth Speaker, and/or HDMI TV to route independent surround channels to each one simultaneously.
 
 > **Firewall tip:** When Windows Defender Firewall prompts on first launch, allow Python on **Private networks** (TCP port `8765` and UDP port `8766`) so Android phones can discover and connect to your PC.

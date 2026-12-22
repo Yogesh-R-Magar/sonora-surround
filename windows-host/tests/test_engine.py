@@ -163,12 +163,60 @@ class TestHostServerIntegration(AioHTTPTestCase):
                 self.assertTrue(got_pong, "Did not receive NTP clock_pong")
                 self.assertTrue(got_binary_audio, "Did not receive binary PCM16 surround frame")
 
+    async def test_browser_tab_pcm16_uplink_reaches_android_speaker(self) -> None:
+        async with self.client.ws_connect("/ws?type=controller") as ctrl_ws:
+            await ctrl_ws.receive_json(timeout=3)
+            await ctrl_ws.send_json({"type": "set_source", "mode": "browser_tab", "label": "Tab: YouTube Music"})
+
+            async with self.client.ws_connect("/ws?type=android&name=Phone+1") as spk_ws:
+                welcome = await spk_ws.receive_json(timeout=3)
+                self.assertEqual(welcome["type"], "welcome")
+
+                # Stream 1024-sample stereo 440 Hz tone with "UP" uplink header (exact studio.js format)
+                n = 1024
+                t = np.arange(n, dtype=np.float32) / 48000.0
+                tone = (np.sin(2.0 * math.pi * 440.0 * t) * 16000.0).astype("<i2")
+                interleaved = np.column_stack((tone, tone)).reshape(-1).tobytes()
+                header = struct.pack(">2sIBB", b"UP", 48000, 2, 0)
+                for _ in range(4):
+                    await ctrl_ws.send_bytes(header + interleaved)
+
+                got_non_silent = False
+                for _ in range(25):
+                    msg = await spk_ws.receive(timeout=3)
+                    if msg.type.name == "BINARY":
+                        frame = unpack_audio_frame(msg.data)
+                        samples = np.frombuffer(frame["pcm16"], dtype="<i2")
+                        if int(np.max(np.abs(samples))) > 500:
+                            got_non_silent = True
+                            break
+
+                self.assertTrue(got_non_silent, "Browser tab audio uplink did not reach Android speaker")
+
     async def test_discovery_beacon_payload(self) -> None:
         beacon = LanDiscoveryBeacon(http_port=8765, discovery_port=0)
         data = json.loads(beacon.build_beacon_payload().decode("utf-8"))
         self.assertEqual(data["service"], "sonora-local")
         self.assertEqual(data["port"], 8765)
         self.assertEqual(data["ws_path"], "/ws")
+
+
+class TestStereoSampleFifo(unittest.TestCase):
+    def test_resamples_44100_10ms_wasapi_chunks_without_stretching(self) -> None:
+        from engine.audio_engine import StereoSampleFifo
+
+        fifo = StereoSampleFifo(target_rate=48000)
+        # Push five 10 ms chunks at 44.1 kHz (441 samples each -> ~480 samples @ 48 kHz each)
+        chunk = np.full((441, 2), 0.5, dtype=np.float32)
+        for _ in range(5):
+            fifo.push(chunk, src_rate=44100)
+
+        out1 = fifo.pop_exact(960)
+        out2 = fifo.pop_exact(960)
+        self.assertEqual(out1.shape, (960, 2))
+        self.assertEqual(out2.shape, (960, 2))
+        self.assertAlmostEqual(float(np.mean(out1)), 0.5, places=2)
+        self.assertAlmostEqual(float(np.mean(out2)), 0.5, places=2)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import pathlib
+import struct
 import time
 import uuid
 from typing import Any, Dict, Set
@@ -85,12 +86,13 @@ class SonoraHostServer:
             except Exception:
                 pass
 
-    def _dispatch_levels_update(self, levels: Dict[str, float], sx: float, sy: float) -> None:
+    def _dispatch_levels_update(self, levels: Dict[str, float], sx: float, sy: float, input_db: float = -60.0) -> None:
         if self._loop is None or not self.controllers:
             return
         payload = json.dumps({
             "type": "telemetry",
             "levels": levels,
+            "input_db": round(input_db, 1),
             "source_x": round(sx, 4),
             "source_y": round(sy, 4),
             "server_time_ms": int(time.time() * 1000),
@@ -249,6 +251,11 @@ class SonoraHostServer:
                     except json.JSONDecodeError:
                         continue
                     await self._handle_ws_message(ws, data, speaker_id)
+                elif msg.type == WSMsgType.BINARY and client_type == "controller":
+                    raw = msg.data
+                    if len(raw) > 8 and raw[:2] == b"UP":
+                        _, sr, ch, _ = struct.unpack_from(">2sIBB", raw, 0)
+                        self.audio_engine.push_browser_pcm16(raw[8:], sample_rate=sr, channels=ch)
                 elif msg.type == WSMsgType.ERROR:
                     break
         finally:
@@ -327,7 +334,7 @@ class SonoraHostServer:
             await self.broadcast_state()
             return
 
-        # 4. Audio input source switch (Windows WASAPI Loopback vs Spatial Demo vs Calibration Pulse)
+        # 4. Audio input source switch (Browser Tab / Local File / Windows WASAPI Loopback / Demo / Calibration)
         if mtype == "set_source":
             mode = data.get("mode", "demo_spatial")
             if mode == "wasapi_loopback":
@@ -338,6 +345,18 @@ class SonoraHostServer:
                 if ok:
                     self.room.playing = True
                 await self._safe_send_text(ws, json.dumps({"type": "notice", "ok": ok, "message": message}))
+            elif mode == "browser_tab":
+                self.audio_engine.close_wasapi_loopback()
+                self.audio_engine.clear_external_audio()
+                self.room.source_mode = "browser_tab"
+                self.room.source_device_name = str(data.get("label") or "Browser Tab Audio (YouTube / Spotify Web)")[:64]
+                self.room.playing = True
+            elif mode == "local_file":
+                self.audio_engine.close_wasapi_loopback()
+                self.audio_engine.clear_external_audio()
+                self.room.source_mode = "local_file"
+                self.room.source_device_name = str(data.get("label") or "Local Audio File")[:64]
+                self.room.playing = True
             elif mode == "calibration":
                 self.audio_engine.close_wasapi_loopback()
                 self.room.source_mode = "calibration"
@@ -377,6 +396,18 @@ class SonoraHostServer:
                     device_index=dev_idx,
                 )
                 self.audio_engine.sync_local_output_writers()
+                if (
+                    self.room.source_mode == "wasapi_loopback"
+                    and name.lower() in self.room.source_device_name.lower()
+                ):
+                    await self._safe_send_text(
+                        ws,
+                        json.dumps({
+                            "type": "notice",
+                            "ok": False,
+                            "message": f"Tip: '{name}' is also your WASAPI loopback source—if you hear echo, mute it here or use 'Capture YouTube / Spotify Tab'.",
+                        }),
+                    )
             await self.broadcast_state()
             return
 

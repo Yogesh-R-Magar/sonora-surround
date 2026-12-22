@@ -255,6 +255,18 @@ button, input, select {
   padding: 16px 18px;
 }
 
+.input-meter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.source-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* ---------- 2D Acoustic Room Map ---------- */
 .stage-column {
   display: flex;

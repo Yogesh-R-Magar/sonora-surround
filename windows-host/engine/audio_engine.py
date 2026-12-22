@@ -1,16 +1,17 @@
 """
 Windows Multi-Output Audio Capture & Local Speaker Engine.
 
-Supports:
-  1. Real Windows System Audio Capture via PyAudioWPatch (WASAPI Loopback):
-     Captures Spotify, YouTube, Netflix, VLC, or any playing Windows audio at 48 kHz.
-  2. Multi-Output Local Windows Speaker Routing:
-     Simultaneously opens independent audio output streams to your laptop speakers,
-     paired Bluetooth speaker(s), HDMI TV, or USB DAC — each playing its own
-     spatialized surround channel with independent ms delay compensation!
-  3. Built-in Spatial Demo Synth & Calibration Generator:
-     Rich, pleasant harmonic ambient chord progression + rhythmic pulse + stereo sweep
-     so you can test and calibrate surround separation immediately on Windows, Linux, or macOS.
+Supports four audio sources cleanly:
+  1. Browser Tab / Screen Capture ("browser_tab"):
+     Receives live 48 kHz stereo PCM16 uplink frames from Chrome/Edge getDisplayMedia()
+     (ideal for YouTube Music, Spotify Web, Netflix — zero driver issues, zero feedback loops).
+  2. Windows System Audio via PyAudioWPatch WASAPI Loopback ("wasapi_loopback"):
+     Captures Spotify Desktop, VLC, games, or any Windows audio with exact native channel
+     downmixing and continuous FIFO sample-rate conversion (fixing 10 ms WASAPI chunking).
+  3. Built-in Spatial Demo Synth ("demo_spatial"):
+     Musical harmonic demo track for instant surround verification.
+  4. Sync Calibration Pulse ("calibration"):
+     Crisp 1 Hz click + 65 Hz sub thump for tuning Bluetooth latency offsets to zero echo.
 """
 
 from __future__ import annotations
@@ -77,13 +78,91 @@ def is_likely_bluetooth(name: str) -> bool:
     return any(kw in lower for kw in BLUETOOTH_KEYWORDS)
 
 
+class StereoSampleFifo:
+    """
+    Thread-safe continuous stereo float32 ring buffer (48 kHz).
+    Solves variable-size WASAPI callbacks (e.g. 441 / 480 / 960 samples) and browser
+    AudioWorklet/ScriptProcessor chunks without ever stretching pitch or dropping clicks.
+    """
+
+    def __init__(self, target_rate: int = DEFAULT_SAMPLE_RATE, max_frames: int = DEFAULT_SAMPLE_RATE // 2) -> None:
+        self.target_rate = target_rate
+        self.max_frames = max_frames
+        self._lock = threading.Lock()
+        self._chunks: List[np.ndarray] = []
+        self._buffered = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._buffered = 0
+
+    def push(self, stereo_f32: np.ndarray, src_rate: int) -> None:
+        if stereo_f32.size == 0:
+            return
+        if stereo_f32.ndim == 1:
+            stereo_f32 = np.stack((stereo_f32, stereo_f32), axis=-1)
+        elif stereo_f32.shape[1] == 1:
+            stereo_f32 = np.repeat(stereo_f32, 2, axis=1)
+        elif stereo_f32.shape[1] > 2:
+            # Downmix multi-channel WASAPI (5.1/7.1) cleanly into stereo L/R
+            stereo_f32 = stereo_f32[:, :2]
+
+        # Accurate sample-rate conversion when source != 48 kHz (e.g. 44.1 kHz or 96 kHz)
+        if src_rate > 0 and src_rate != self.target_rate:
+            src_n = stereo_f32.shape[0]
+            dst_n = max(1, int(round(src_n * self.target_rate / float(src_rate))))
+            x_old = np.linspace(0.0, 1.0, src_n, endpoint=False, dtype=np.float32)
+            x_new = np.linspace(0.0, 1.0, dst_n, endpoint=False, dtype=np.float32)
+            l = np.interp(x_new, x_old, stereo_f32[:, 0])
+            r = np.interp(x_new, x_old, stereo_f32[:, 1])
+            stereo_f32 = np.stack((l, r), axis=-1).astype(np.float32)
+        else:
+            stereo_f32 = np.ascontiguousarray(stereo_f32, dtype=np.float32)
+
+        with self._lock:
+            self._chunks.append(stereo_f32)
+            self._buffered += stereo_f32.shape[0]
+            # Keep latency tightly bounded (~180 ms max backlog)
+            cap = int(self.target_rate * 0.18)
+            while self._buffered > cap and len(self._chunks) > 1:
+                dropped = self._chunks.pop(0)
+                self._buffered -= dropped.shape[0]
+
+    def pop_exact(self, n: int) -> np.ndarray:
+        with self._lock:
+            if self._buffered < n:
+                if self._buffered == 0:
+                    return np.zeros((n, 2), dtype=np.float32)
+                # Partial flush padded with zeros only on underrun
+                combined = np.concatenate(self._chunks, axis=0)
+                self._chunks.clear()
+                self._buffered = 0
+                out = np.zeros((n, 2), dtype=np.float32)
+                out[: combined.shape[0]] = combined
+                return out
+
+            needed = n
+            parts: List[np.ndarray] = []
+            while needed > 0 and self._chunks:
+                head = self._chunks[0]
+                if head.shape[0] <= needed:
+                    parts.append(self._chunks.pop(0))
+                    needed -= head.shape[0]
+                else:
+                    parts.append(head[:needed])
+                    self._chunks[0] = head[needed:]
+                    needed = 0
+            self._buffered -= n
+            return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+
 class SpatialDemoGenerator:
     """Generates a rich, musical stereo spatial demo track + calibration pulses."""
 
     def __init__(self, sample_rate: int = DEFAULT_SAMPLE_RATE) -> None:
         self.sample_rate = sample_rate
         self.sample_cursor = 0
-        # Warm cinema chord progression (Cmaj9 -> Am9 -> Fmaj9 -> G13)
         self.chords = [
             (65.41, 130.81, 164.81, 196.00, 246.94, 293.66),
             (55.00, 110.00, 130.81, 164.81, 196.00, 246.94),
@@ -96,11 +175,9 @@ class SpatialDemoGenerator:
         self.sample_cursor += n
 
         if mode == "calibration":
-            # Crisp 1-second sync pulse click + alternating L/R sweep for delay tuning
             beat = t % 1.0
             click_env = np.exp(-beat * 55.0) * (beat < 0.08)
             click = np.sin(2.0 * math.pi * 1000.0 * t) * click_env * 0.7
-            # Deep 65 Hz sub thump on beat 0.5
             sub_beat = (t + 0.5) % 1.0
             sub_env = np.exp(-sub_beat * 18.0) * (sub_beat < 0.25)
             sub = np.sin(2.0 * math.pi * 65.0 * t) * sub_env * 0.55
@@ -108,17 +185,14 @@ class SpatialDemoGenerator:
             right = click + sub
             return np.stack((left, right), axis=-1).astype(np.float32)
 
-        # Musical spatial demo: warm bassline + shimmering stereo arpeggio + centered vocal pad
         chord_idx = int((t[0] // 4.0) % len(self.chords))
         bass_f, f1, f2, f3, f4, f5 = self.chords[chord_idx]
 
-        # Deep sub/bass pulse (great for testing Subwoofer LFE crossover!)
-        beat_pos = (t * 2.0) % 1.0  # 120 BPM
+        beat_pos = (t * 2.0) % 1.0
         kick_env = np.exp(-beat_pos * 9.0)
         kick_freq = 48.0 + 75.0 * np.exp(-beat_pos * 28.0)
         sub_bass = 0.34 * np.sin(2.0 * math.pi * bass_f * t) + 0.24 * np.sin(2.0 * math.pi * kick_freq * beat_pos) * kick_env
 
-        # Center warm vocal-band pad (great for Center channel isolation)
         pad_env = 0.65 + 0.35 * np.sin(2.0 * math.pi * 0.25 * t)
         center_pad = (
             0.16 * np.sin(2.0 * math.pi * f2 * t)
@@ -126,7 +200,6 @@ class SpatialDemoGenerator:
             + 0.08 * np.sin(2.0 * math.pi * (f3 * 2.0) * t)
         ) * pad_env
 
-        # Wide stereo arpeggio (great for Front L/R & Rear ambient extraction!)
         arp_step = ((t * 4.0).astype(np.int64)) % 4
         arp_notes = np.array([f3, f4, f5, f4 * 1.5], dtype=np.float64)[arp_step]
         arp_env = np.exp(-((t * 4.0) % 1.0) * 6.0)
@@ -134,7 +207,6 @@ class SpatialDemoGenerator:
         pan_l = 0.5 + 0.45 * np.sin(2.0 * math.pi * 0.35 * t)
         pan_r = 1.0 - pan_l
 
-        # Subtle wide stereo shimmer for rear speakers
         shimmer_l = 0.09 * np.sin(2.0 * math.pi * (f5 * 2.0) * t + 0.4) * (0.5 + 0.5 * np.sin(2.0 * math.pi * 0.6 * t))
         shimmer_r = 0.09 * np.sin(2.0 * math.pi * (f5 * 2.004) * t + 1.9) * (0.5 + 0.5 * np.cos(2.0 * math.pi * 0.6 * t))
 
@@ -176,11 +248,10 @@ class LocalOutputWriter:
     def write_mono_float32(self, mono_f32: np.ndarray) -> None:
         if self._stream is None or self._stop_event.is_set():
             return
-        # Simple linear resample if Windows Bluetooth Hands-Free / HDMI runs at 44.1 kHz
         if self.native_rate != self.sample_rate:
             target_len = max(1, int(round(mono_f32.shape[0] * self.native_rate / self.sample_rate)))
-            x_old = np.linspace(0.0, 1.0, mono_f32.shape[0], dtype=np.float32)
-            x_new = np.linspace(0.0, 1.0, target_len, dtype=np.float32)
+            x_old = np.linspace(0.0, 1.0, mono_f32.shape[0], endpoint=False, dtype=np.float32)
+            x_new = np.linspace(0.0, 1.0, target_len, endpoint=False, dtype=np.float32)
             mono_f32 = np.interp(x_new, x_old, mono_f32).astype(np.float32)
 
         pcm = np.clip(mono_f32 * 32767.0, -32768, 32767).astype("<i2")
@@ -232,18 +303,13 @@ class LocalOutputWriter:
 class SurroundAudioEngine:
     """
     Central 50 Hz audio frame pump (20 ms frames @ 48 kHz).
-
-    Captures Windows WASAPI system audio (or runs the built-in spatial demo/calibration synth),
-    runs SpatialSurroundDSP for every active speaker, drives local Windows outputs directly
-    (with Bluetooth delay alignment), and invokes an async callback to push binary PCM16 frames
-    to every connected Android/Wi-Fi speaker.
     """
 
     def __init__(
         self,
         room: RoomState,
         on_network_frame: Callable[[str, bytes], None],
-        on_levels_update: Callable[[Dict[str, float], float, float], None],
+        on_levels_update: Callable[[Dict[str, float], float, float, float], None],
     ) -> None:
         self.room = room
         self.on_network_frame = on_network_frame
@@ -252,22 +318,41 @@ class SurroundAudioEngine:
         self.demo = SpatialDemoGenerator(room.sample_rate)
 
         self._pa: Any = None
+        self._init_pyaudio()
+
+        self._loopback_stream: Any = None
+        self._loopback_rate: int = DEFAULT_SAMPLE_RATE
+        self._loopback_channels: int = 2
+        self._selected_loopback_index: Optional[int] = None
+        self._external_fifo = StereoSampleFifo(room.sample_rate)
+        self._local_writers: Dict[str, LocalOutputWriter] = {}
+
+        self._seq = 0
+        self._running = False
+        self._task: Optional[asyncio.Task[None]] = None
+        self.input_level_db: float = -60.0
+
+    def _init_pyaudio(self) -> None:
         if pyaudio is not None:
             try:
                 self._pa = pyaudio.PyAudio()
             except Exception:
                 self._pa = None
 
-        self._loopback_stream: Any = None
-        self._loopback_rate: int = DEFAULT_SAMPLE_RATE
-        self._loopback_channels: int = 2
-        self._loopback_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=16)
-        self._local_writers: Dict[str, LocalOutputWriter] = {}
+    def push_browser_pcm16(self, pcm16_interleaved: bytes, sample_rate: int = DEFAULT_SAMPLE_RATE, channels: int = 2) -> None:
+        """Ingest live stereo PCM16 audio streamed from the Studio browser tab / file player."""
+        if not pcm16_interleaved:
+            return
+        raw = np.frombuffer(pcm16_interleaved, dtype="<i2").astype(np.float32) / 32768.0
+        if channels <= 1:
+            stereo = np.stack((raw, raw), axis=-1)
+        else:
+            usable = (raw.shape[0] // channels) * channels
+            stereo = raw[:usable].reshape(-1, channels)[:, :2]
+        self._external_fifo.push(stereo, src_rate=sample_rate)
 
-        self._seq = 0
-        self._running = False
-        self._task: Optional[asyncio.Task[None]] = None
-        self._selected_loopback_index: Optional[int] = None
+    def clear_external_audio(self) -> None:
+        self._external_fifo.clear()
 
     def list_local_audio_devices(self) -> Dict[str, Any]:
         """Enumerate Windows/host output speakers (laptop, Bluetooth, HDMI) and WASAPI loopback sources."""
@@ -280,6 +365,7 @@ class SurroundAudioEngine:
                 "has_wasapi": False,
                 "outputs": outputs,
                 "loopbacks": loopbacks,
+                "selected_loopback_index": self._selected_loopback_index,
             }
 
         try:
@@ -322,51 +408,71 @@ class SurroundAudioEngine:
             "has_wasapi": HAS_WASAPI,
             "outputs": outputs,
             "loopbacks": loopbacks,
+            "selected_loopback_index": self._selected_loopback_index,
         }
 
     def open_wasapi_loopback(self, device_index: Optional[int] = None) -> tuple[bool, str]:
-        """Start capturing live Windows system audio via WASAPI loopback."""
+        """Start capturing live Windows system audio via WASAPI loopback (Spotify, YouTube, VLC, etc.)."""
         self.close_wasapi_loopback()
+        self._external_fifo.clear()
 
         if self._pa is None or not HAS_WASAPI:
-            return False, "Windows WASAPI loopback requires PyAudioWPatch on Windows. Using Spatial Demo Synth."
+            return (
+                False,
+                "Windows WASAPI loopback driver (PyAudioWPatch) is not active. "
+                "Use 'Capture YouTube / Spotify Tab' right in Chrome/Edge — it works with zero drivers!",
+            )
 
         try:
             target = None
             if device_index is not None:
                 target = self._pa.get_device_info_by_index(device_index)
-            else:
+            elif hasattr(self._pa, "get_default_wasapi_loopback"):
+                try:
+                    target = self._pa.get_default_wasapi_loopback()
+                except Exception:
+                    target = None
+
+            if target is None:
                 wasapi_info = self._pa.get_host_api_info_by_type(pyaudio.paWASAPI)
                 default_speakers = self._pa.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
-                if not default_speakers.get("isLoopbackDevice", False):
+                if default_speakers.get("isLoopbackDevice", False):
+                    target = default_speakers
+                else:
                     for lb in self._pa.get_loopback_device_info_generator():
                         if default_speakers["name"] in lb["name"]:
                             target = lb
                             break
-                else:
-                    target = default_speakers
+                    if target is None:
+                        # Last resort: pick the first available loopback device
+                        for lb in self._pa.get_loopback_device_info_generator():
+                            target = lb
+                            break
 
             if target is None:
-                return False, "No Windows WASAPI loopback device found."
+                return False, "No Windows WASAPI loopback device found. Try 'Capture YouTube / Spotify Tab'."
 
-            self._loopback_rate = int(target["defaultSampleRate"])
-            self._loopback_channels = max(1, min(2, int(target["maxInputChannels"])))
+            self._loopback_rate = int(target["defaultSampleRate"]) or DEFAULT_SAMPLE_RATE
+            # IMPORTANT: Open WASAPI shared loopback with its EXACT native channel count (2, 4, 6, 8)
+            # and downmix inside the callback; forcing channels=2 throws Errno -9998 on 5.1/Spatial devices!
+            self._loopback_channels = max(1, int(target["maxInputChannels"]))
             self._selected_loopback_index = int(target["index"])
 
             def _cb(in_data: bytes, frame_count: int, time_info: Any, status: int) -> tuple[None, int]:
                 samples = np.frombuffer(in_data, dtype="<i2").astype(np.float32) / 32768.0
-                if self._loopback_channels == 1:
+                ch = self._loopback_channels
+                if ch == 1:
                     stereo = np.stack((samples, samples), axis=-1)
                 else:
-                    stereo = samples.reshape(-1, self._loopback_channels)[:, :2]
-                try:
-                    self._loopback_queue.put_nowait(stereo)
-                except queue.Full:
-                    try:
-                        self._loopback_queue.get_nowait()
-                        self._loopback_queue.put_nowait(stereo)
-                    except queue.Empty:
-                        pass
+                    usable = (samples.shape[0] // ch) * ch
+                    multi = samples[:usable].reshape(-1, ch)
+                    # If 5.1/7.1 (ch >= 6), blend Center (idx 2) gently into L/R
+                    if ch >= 6:
+                        c = multi[:, 2] * 0.707
+                        stereo = np.stack((multi[:, 0] + c, multi[:, 1] + c), axis=-1)
+                    else:
+                        stereo = multi[:, :2]
+                self._external_fifo.push(stereo, src_rate=self._loopback_rate)
                 return (None, pyaudio.paContinue)
 
             frames_per_buf = max(256, int(round(self._loopback_rate * 0.02)))
@@ -382,10 +488,10 @@ class SurroundAudioEngine:
             self._loopback_stream.start_stream()
             self.room.source_mode = "wasapi_loopback"
             self.room.source_device_name = str(target["name"])
-            return True, f"Capturing Windows audio: {target['name']}"
+            return True, f"Capturing Windows audio from: {target['name']}"
         except Exception as exc:
             self.close_wasapi_loopback()
-            return False, f"WASAPI capture error: {exc}"
+            return False, f"WASAPI capture error ({exc}). Try 'Capture YouTube / Spotify Tab' instead."
 
     def close_wasapi_loopback(self) -> None:
         if self._loopback_stream is not None:
@@ -395,11 +501,6 @@ class SurroundAudioEngine:
             except Exception:
                 pass
             self._loopback_stream = None
-        while not self._loopback_queue.empty():
-            try:
-                self._loopback_queue.get_nowait()
-            except queue.Empty:
-                break
 
     def sync_local_output_writers(self) -> None:
         """Ensure every enabled local Windows speaker has an active output writer."""
@@ -418,22 +519,12 @@ class SurroundAudioEngine:
                 self._local_writers[sid] = LocalOutputWriter(self._pa, sp.device_index, self.room.sample_rate)
 
     def _next_input_stereo(self) -> np.ndarray:
-        """Fetch next 20 ms stereo float32 block (960 samples @ 48 kHz)."""
-        if self.room.source_mode == "wasapi_loopback" and self._loopback_stream is not None:
-            try:
-                block = self._loopback_queue.get_nowait()
-                if block.shape[0] != DEFAULT_FRAME_SAMPLES:
-                    x_old = np.linspace(0.0, 1.0, block.shape[0], dtype=np.float32)
-                    x_new = np.linspace(0.0, 1.0, DEFAULT_FRAME_SAMPLES, dtype=np.float32)
-                    l = np.interp(x_new, x_old, block[:, 0])
-                    r = np.interp(x_new, x_old, block[:, 1])
-                    return np.stack((l, r), axis=-1).astype(np.float32)
-                return block
-            except queue.Empty:
-                return np.zeros((DEFAULT_FRAME_SAMPLES, 2), dtype=np.float32)
-
+        """Fetch next exact 20 ms stereo float32 block (960 samples @ 48 kHz)."""
         if not self.room.playing:
             return np.zeros((DEFAULT_FRAME_SAMPLES, 2), dtype=np.float32)
+
+        if self.room.source_mode in ("wasapi_loopback", "browser_tab", "local_file"):
+            return self._external_fifo.pop_exact(DEFAULT_FRAME_SAMPLES)
 
         return self.demo.next_stereo_block(DEFAULT_FRAME_SAMPLES, mode=self.room.source_mode)
 
@@ -451,75 +542,70 @@ class SurroundAudioEngine:
             if now_perf < next_tick:
                 await asyncio.sleep(next_tick - now_perf)
             next_tick += frame_duration
-            # Guard against drift if OS slept
             if time.perf_counter() - next_tick > 0.1:
                 next_tick = time.perf_counter() + frame_duration
 
-            # Advance 2D room orbit animation whenever playing
             if self.room.playing:
                 self.dsp.advance_orbit(self.room, frame_duration)
 
             stereo = self._next_input_stereo()
+            in_rms = float(np.sqrt(np.mean(stereo * stereo) + 1e-12))
+            self.input_level_db = round(max(-60.0, min(0.0, 20.0 * math.log10(in_rms + 1e-12))), 1)
+
             speakers = list(self.room.speakers.values())
-            if not speakers:
-                continue
-
-            self.dsp.prune_speakers({s.id for s in speakers})
-            any_solo = any(s.solo for s in speakers)
-
-            # Calculate max local Bluetooth/output latency so faster local speakers delay to match it
-            local_delays = [
-                max(0.0, s.delay_ms)
-                for s in speakers
-                if s.kind in ("windows_local", "windows_bluetooth") and s.enabled
-            ]
-            max_local_bt_ms = max(local_delays) if local_delays else 0.0
-
-            pts_ms = int(time.time() * 1000)
-            self._seq = (self._seq + 1) & 0xFFFFFFFF
             levels: Dict[str, float] = {}
 
-            for sp in speakers:
-                # For local Windows speakers: delay faster speakers so they align with slower Bluetooth speakers!
-                # Example: Laptop speaker (delay_ms=0) + Bluetooth speaker (delay_ms=180)
-                #   -> Laptop output gets 180 ms software delay; Bluetooth gets 0 ms extra delay!
-                extra_local_delay = 0.0
-                if sp.kind in ("windows_local", "windows_bluetooth"):
-                    extra_local_delay = max(0.0, max_local_bt_ms - max(0.0, sp.delay_ms))
+            if speakers:
+                self.dsp.prune_speakers({s.id for s in speakers})
+                any_solo = any(s.solo for s in speakers)
 
-                mono_f32, level_db = self.dsp.render_speaker_mono(
-                    stereo,
-                    self.room,
-                    sp,
-                    any_solo=any_solo,
-                    apply_local_delay_ms=extra_local_delay,
-                )
-                sp.level_db = round(level_db, 1)
-                levels[sp.id] = sp.level_db
+                local_delays = [
+                    max(0.0, s.delay_ms)
+                    for s in speakers
+                    if s.kind in ("windows_local", "windows_bluetooth") and s.enabled
+                ]
+                max_local_bt_ms = max(local_delays) if local_delays else 0.0
 
-                if sp.kind in ("windows_local", "windows_bluetooth"):
-                    writer = self._local_writers.get(sp.id)
-                    if writer is not None:
-                        writer.write_mono_float32(mono_f32)
-                else:
-                    # Stream compact binary PCM16 frame to Android / Wi-Fi Web speaker
-                    pcm_bytes = np.clip(mono_f32 * 32767.0, -32768, 32767).astype("<i2").tobytes()
-                    flags = 0x02 if sp.muted else 0x00
-                    frame = pack_audio_frame(
-                        seq=self._seq,
-                        pts_ms=pts_ms,
-                        pcm16_bytes=pcm_bytes,
-                        sample_rate=self.room.sample_rate,
-                        channels=1,
-                        flags=flags,
+                pts_ms = int(time.time() * 1000)
+                self._seq = (self._seq + 1) & 0xFFFFFFFF
+
+                for sp in speakers:
+                    extra_local_delay = 0.0
+                    if sp.kind in ("windows_local", "windows_bluetooth"):
+                        extra_local_delay = max(0.0, max_local_bt_ms - max(0.0, sp.delay_ms))
+
+                    mono_f32, level_db = self.dsp.render_speaker_mono(
+                        stereo,
+                        self.room,
+                        sp,
+                        any_solo=any_solo,
+                        apply_local_delay_ms=extra_local_delay,
                     )
-                    self.on_network_frame(sp.id, frame)
+                    sp.level_db = round(level_db, 1)
+                    levels[sp.id] = sp.level_db
 
-            # Broadcast live VU meters + orbit cursor to Studio UI at ~16 Hz
+                    if sp.kind in ("windows_local", "windows_bluetooth"):
+                        writer = self._local_writers.get(sp.id)
+                        if writer is not None:
+                            writer.write_mono_float32(mono_f32)
+                    else:
+                        pcm_bytes = np.clip(mono_f32 * 32767.0, -32768, 32767).astype("<i2").tobytes()
+                        flags = 0x02 if sp.muted else 0x00
+                        frame = pack_audio_frame(
+                            seq=self._seq,
+                            pts_ms=pts_ms,
+                            pcm16_bytes=pcm_bytes,
+                            sample_rate=self.room.sample_rate,
+                            channels=1,
+                            flags=flags,
+                        )
+                        self.on_network_frame(sp.id, frame)
+
+            # Always broadcast telemetry (including input_level_db!) even when 0 speakers are connected
             level_counter += 1
             if level_counter >= 3:
                 level_counter = 0
-                self.on_levels_update(levels, self.room.source_x, self.room.source_y)
+                self.on_levels_update(levels, self.room.source_x, self.room.source_y, self.input_level_db)
 
     async def stop(self) -> None:
         self._running = False

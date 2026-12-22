@@ -1,6 +1,10 @@
 /**
  * Sonora Local Studio Controller — Host Web UI Logic.
- * Communicates with local Windows host via WebSocket (/ws?type=controller) & REST (/api/info, /api/presets).
+ * Supports:
+ *   - 1-click Browser Tab Audio Capture (YouTube Music / Spotify Web via getDisplayMedia)
+ *   - Local MP3 / WAV / FLAC song player routed straight to the surround engine
+ *   - Windows System Audio (WASAPI Loopback) with selectable capture device
+ *   - Live Input Signal VU meter + 2D Room Map + Local Windows multi-output routing
  */
 (function () {
   "use strict";
@@ -8,8 +12,17 @@
   let ws = null;
   let room = null;
   let hostInfo = null;
-  let qrMode = "android"; // "android" | "web"
+  let qrMode = "android";
   let moveThrottle = 0;
+
+  // Browser audio uplink state (for YouTube Music / Spotify Web tab capture & local song files)
+  let uplinkCtx = null;
+  let uplinkProcessor = null;
+  let uplinkSilentGain = null;
+  let tabStream = null;
+  let tabSourceNode = null;
+  let fileSourceNode = null;
+  let fileObjectUrl = null;
 
   const canvasEl = document.getElementById("roomCanvas");
   const roomMap = new window.RoomMapCanvas(canvasEl, {
@@ -45,8 +58,156 @@
     el.textContent = msg;
     el.classList.add("visible");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove("visible"), 3400);
+    showToast._t = setTimeout(() => el.classList.remove("visible"), 4500);
   }
+
+  // ---------------- Browser Stereo PCM16 Uplink (YouTube Music / Spotify Web / MP3) ----------------
+
+  function ensureUplinkGraph() {
+    if (!uplinkCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      uplinkCtx = new AC({ sampleRate: 48000 });
+      uplinkProcessor = uplinkCtx.createScriptProcessor(1024, 2, 2);
+      uplinkSilentGain = uplinkCtx.createGain();
+      uplinkSilentGain.gain.value = 0;
+
+      uplinkProcessor.onaudioprocess = (ev) => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!room || (room.source_mode !== "browser_tab" && room.source_mode !== "local_file")) return;
+
+        const left = ev.inputBuffer.getChannelData(0);
+        const right = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
+        const n = left.length;
+        const buf = new ArrayBuffer(8 + n * 4);
+        const view = new DataView(buf);
+        // 8-byte uplink header: "UP" + uint32 sampleRate + uint8 channels + uint8 pad
+        view.setUint8(0, 0x55); // 'U'
+        view.setUint8(1, 0x50); // 'P'
+        view.setUint32(2, Math.round(uplinkCtx.sampleRate), false);
+        view.setUint8(6, 2);
+        view.setUint8(7, 0);
+
+        const pcm = new Int16Array(buf, 8, n * 2);
+        for (let i = 0; i < n; i++) {
+          const l = Math.max(-1, Math.min(1, left[i]));
+          const r = Math.max(-1, Math.min(1, right[i]));
+          pcm[i * 2] = l < 0 ? l * 32768 : l * 32767;
+          pcm[i * 2 + 1] = r < 0 ? r * 32768 : r * 32767;
+        }
+        ws.send(buf);
+      };
+
+      uplinkProcessor.connect(uplinkSilentGain);
+      uplinkSilentGain.connect(uplinkCtx.destination);
+    }
+    if (uplinkCtx.state === "suspended") {
+      uplinkCtx.resume();
+    }
+  }
+
+  function stopTabCapture(notifyServer = false) {
+    if (tabSourceNode) {
+      try { tabSourceNode.disconnect(); } catch {}
+      tabSourceNode = null;
+    }
+    if (tabStream) {
+      tabStream.getTracks().forEach((t) => t.stop());
+      tabStream = null;
+    }
+    const btn = document.getElementById("captureTabBtn");
+    btn.textContent = "Capture YouTube / Spotify Tab";
+    btn.className = "btn btn-primary";
+    if (notifyServer && room && room.source_mode === "browser_tab") {
+      send({ type: "update_room", playing: false });
+    }
+  }
+
+  async function startTabCapture() {
+    if (tabStream) {
+      stopTabCapture(true);
+      showToast("Stopped browser tab audio capture");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      showToast("Tab capture requires Chrome or Edge opened at http://localhost:8765");
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+        },
+        preferCurrentTab: false,
+        systemAudio: "include",
+      });
+
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        stream.getTracks().forEach((t) => t.stop());
+        showToast('No audio captured — make sure "Also share tab audio" (or system audio) is checked!');
+        return;
+      }
+
+      // Pause local file if it was playing
+      const audioEl = document.getElementById("localAudioEl");
+      if (!audioEl.paused) audioEl.pause();
+
+      ensureUplinkGraph();
+      tabStream = stream;
+      tabSourceNode = uplinkCtx.createMediaStreamSource(new MediaStream(audioTracks));
+      tabSourceNode.connect(uplinkProcessor);
+
+      const label = audioTracks[0].label || "YouTube / Spotify Tab";
+      send({ type: "set_source", mode: "browser_tab", label: `Tab: ${label}` });
+
+      const btn = document.getElementById("captureTabBtn");
+      btn.textContent = "Stop Tab Capture";
+      btn.className = "btn btn-playing";
+      showToast(`Streaming live audio from "${label}" into surround!`);
+
+      audioTracks[0].onended = () => {
+        stopTabCapture(true);
+        showToast("Browser tab sharing ended");
+      };
+      // Stop unneeded video track frames? Keep video track alive only if Chrome stops audio without it
+      stream.getVideoTracks().forEach((vt) => {
+        vt.onended = () => stopTabCapture(true);
+      });
+    } catch (err) {
+      if (err && err.name !== "NotAllowedError") {
+        showToast(`Tab capture failed: ${err.message || err}`);
+      }
+    }
+  }
+
+  function handleLocalFilePicked(file) {
+    if (!file) return;
+    stopTabCapture(false);
+    ensureUplinkGraph();
+
+    const audioEl = document.getElementById("localAudioEl");
+    if (fileObjectUrl) URL.revokeObjectURL(fileObjectUrl);
+    fileObjectUrl = URL.createObjectURL(file);
+    audioEl.src = fileObjectUrl;
+
+    if (!fileSourceNode) {
+      fileSourceNode = uplinkCtx.createMediaElementSource(audioEl);
+      fileSourceNode.connect(uplinkProcessor);
+    }
+
+    document.getElementById("localPlayerRow").style.display = "flex";
+    document.getElementById("localTrackName").textContent = file.name;
+    send({ type: "set_source", mode: "local_file", label: `File: ${file.name}` });
+    audioEl.play().catch(() => {});
+    showToast(`Playing "${file.name}" through surround speakers`);
+  }
+
+  // ---------------- WebSocket & REST Sync ----------------
 
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -65,7 +226,7 @@
         renderStudio();
       } else if (data.type === "telemetry") {
         roomMap.updateTelemetry(data.levels, data.source_x, data.source_y);
-        updateVuBars(data.levels);
+        updateVuBars(data.levels, data.input_db);
       } else if (data.type === "notice") {
         showToast(data.message);
       }
@@ -84,6 +245,7 @@
       hostInfo = await res.json();
       document.getElementById("lanReadout").textContent = `${hostInfo.primary_ip}:${hostInfo.port}`;
       renderLocalDevices();
+      renderLoopbackPicker();
       renderQrModal();
     } catch (e) {
       console.error(e);
@@ -100,7 +262,7 @@
     }
   }
 
-  function updateVuBars(levels) {
+  function updateVuBars(levels, inputDb) {
     for (const [id, db] of Object.entries(levels || {})) {
       const bar = document.querySelector(`[data-vu="${CSS.escape(id)}"]`);
       if (bar) {
@@ -108,25 +270,53 @@
         bar.style.width = `${pct.toFixed(1)}%`;
       }
     }
+    if (typeof inputDb === "number") {
+      const inBar = document.getElementById("inputVuBar");
+      const inVal = document.getElementById("inputDbVal");
+      const pct = Math.max(0, Math.min(100, ((inputDb + 56) / 52) * 100));
+      inBar.style.width = `${pct.toFixed(1)}%`;
+      if (inputDb <= -55) {
+        inVal.textContent = "SILENT";
+        inVal.style.color = "var(--text-muted)";
+      } else {
+        inVal.textContent = `${inputDb.toFixed(0)} dB`;
+        inVal.style.color = "var(--accent-emerald)";
+      }
+    }
+  }
+
+  function renderLoopbackPicker() {
+    const row = document.getElementById("loopbackPickerRow");
+    const sel = document.getElementById("loopbackSelect");
+    const lbs = hostInfo?.audio_devices?.loopbacks || [];
+    if (lbs.length === 0) {
+      row.style.display = "none";
+      return;
+    }
+    row.style.display = "flex";
+    const cur = sel.value || String(hostInfo.audio_devices.selected_loopback_index ?? lbs[0].index);
+    sel.innerHTML = lbs
+      .map((d) => `<option value="${d.index}">${escapeHtml(d.name)} (${d.sample_rate}Hz · ${d.channels}ch)</option>`)
+      .join("");
+    if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
   }
 
   function renderStudio() {
     if (!room) return;
 
-    // Transport play/pause
     const playBtn = document.getElementById("playBtn");
     playBtn.textContent = room.playing ? "Pause" : "Start Surround";
     playBtn.className = room.playing ? "btn btn-playing" : "btn btn-primary";
 
-    // Source selector
     document.getElementById("sourceSelect").value = room.source_mode;
     document.getElementById("sourceName").textContent = room.source_device_name;
 
-    // Master volume
+    const sysBtn = document.getElementById("captureSystemBtn");
+    sysBtn.className = room.source_mode === "wasapi_loopback" ? "btn btn-playing" : "btn";
+
     document.getElementById("masterVol").value = Math.round(room.master_volume * 100);
     document.getElementById("masterVolVal").textContent = `${Math.round(room.master_volume * 100)}%`;
 
-    // Orbit mode buttons
     document.querySelectorAll("[data-orbit]").forEach((btn) => {
       btn.classList.toggle("btn-active", btn.dataset.orbit === room.orbit_mode);
     });
@@ -173,9 +363,7 @@
         const badge =
           s.kind === "android"
             ? `<span class="tag tag-android">Android</span>`
-            : s.kind === "windows_bluetooth"
-            ? `<span class="tag tag-win">Windows</span>`
-            : s.kind === "windows_local"
+            : s.kind === "windows_bluetooth" || s.kind === "windows_local"
             ? `<span class="tag tag-win">Windows</span>`
             : `<span class="tag tag-web">Wi-Fi Web</span>`;
         const btBadge = s.is_bluetooth ? `<span class="tag tag-bt">Bluetooth</span>` : "";
@@ -221,7 +409,6 @@
       })
       .join("");
 
-    // Set selected role values & attach listeners
     speakers.forEach((s) => {
       const sel = container.querySelector(`[data-role-for="${CSS.escape(s.id)}"]`);
       if (sel) {
@@ -366,12 +553,46 @@
   }
 
   // ---------------- Bind Static Controls ----------------
+  document.getElementById("captureTabBtn").onclick = startTabCapture;
+
+  document.getElementById("captureSystemBtn").onclick = () => {
+    stopTabCapture(false);
+    const sel = document.getElementById("loopbackSelect");
+    const devIdx = sel && sel.value ? Number(sel.value) : null;
+    send({ type: "set_source", mode: "wasapi_loopback", device_index: devIdx });
+  };
+
+  document.getElementById("applyLoopbackBtn").onclick = () => {
+    stopTabCapture(false);
+    const sel = document.getElementById("loopbackSelect");
+    const devIdx = sel && sel.value ? Number(sel.value) : null;
+    send({ type: "set_source", mode: "wasapi_loopback", device_index: devIdx });
+  };
+
+  document.getElementById("localFileInput").onchange = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleLocalFilePicked(file);
+  };
+
   document.getElementById("playBtn").onclick = () => {
     send({ type: "update_room", playing: !(room && room.playing) });
   };
 
   document.getElementById("sourceSelect").onchange = (e) => {
-    send({ type: "set_source", mode: e.target.value });
+    const val = e.target.value;
+    if (val === "browser_tab") {
+      startTabCapture();
+    } else if (val === "local_file") {
+      document.getElementById("localFileInput").click();
+    } else if (val === "wasapi_loopback") {
+      stopTabCapture(false);
+      const sel = document.getElementById("loopbackSelect");
+      const devIdx = sel && sel.value ? Number(sel.value) : null;
+      send({ type: "set_source", mode: "wasapi_loopback", device_index: devIdx });
+    } else {
+      stopTabCapture(false);
+      send({ type: "set_source", mode: val });
+    }
   };
 
   document.getElementById("sweepBtn").onclick = () => {
@@ -424,7 +645,6 @@
     }
   };
 
-  // Modal controls
   const modal = document.getElementById("qrModal");
   document.getElementById("openQrBtn").onclick = () => {
     refreshInfo();

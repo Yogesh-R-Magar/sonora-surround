@@ -22,8 +22,10 @@
 
     <div class="transport-bar">
       <select id="sourceSelect" class="select-input" aria-label="Audio Source">
-        <option value="wasapi_loopback">Windows System Audio (WASAPI Loopback)</option>
         <option value="demo_spatial">Built-in Spatial Demo Track</option>
+        <option value="browser_tab">Browser Tab Audio (YouTube Music / Spotify Web)</option>
+        <option value="wasapi_loopback">Windows System Audio (Spotify App / PC)</option>
+        <option value="local_file">Local Song File (MP3 / WAV / FLAC)</option>
         <option value="calibration">Sync Calibration Pulse (Click + Sub)</option>
       </select>
 
@@ -41,8 +43,49 @@
   </header>
 
   <main class="studio-main">
-    <!-- Left Stage: 2D Acoustic Room Map + Spatial Motion -->
+    <!-- Left Stage: Music Input Strip + 2D Acoustic Room Map + Local Windows Outputs -->
     <section class="stage-column">
+      <!-- Music Input Deck (Spotify, YouTube Music, Local Songs, Windows Loopback) -->
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Music Input — Spotify · YouTube Music · Local Songs</h2>
+          <div class="input-meter-wrap">
+            <span class="speaker-meta">INPUT</span>
+            <div class="vu-track" style="width:110px;margin:0"><div id="inputVuBar" class="vu-fill"></div></div>
+            <span id="inputDbVal" class="mono" style="font-size:11px;color:var(--text-secondary);min-width:46px;text-align:right">SILENT</span>
+          </div>
+        </div>
+        <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+          <div class="source-actions-row">
+            <button id="captureTabBtn" class="btn btn-primary">Capture YouTube / Spotify Tab</button>
+            <button id="captureSystemBtn" class="btn">Capture Windows System Audio</button>
+            <label class="btn" style="cursor:pointer">
+              Play MP3 / WAV File
+              <input id="localFileInput" type="file" accept="audio/*" style="display:none" />
+            </label>
+          </div>
+
+          <div id="loopbackPickerRow" class="device-row" style="display:none">
+            <label for="loopbackSelect" class="speaker-meta" style="white-space:nowrap">Windows Capture Device:</label>
+            <select id="loopbackSelect" class="select-input" style="flex:1"></select>
+            <button id="applyLoopbackBtn" class="btn btn-sm btn-active">Listen</button>
+          </div>
+
+          <div id="localPlayerRow" class="device-row" style="display:none;flex-direction:column;align-items:stretch;gap:6px">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span id="localTrackName" style="font-size:12px;font-weight:600">No track loaded</span>
+              <span class="speaker-meta">Routed directly to surround speakers</span>
+            </div>
+            <audio id="localAudioEl" controls style="width:100%;height:34px"></audio>
+          </div>
+
+          <p class="speaker-meta" style="margin:0;line-height:1.5">
+            <strong>Best for YouTube Music &amp; Spotify Web:</strong> Open them in Chrome/Edge, click <strong>Capture YouTube / Spotify Tab</strong>, pick that tab, and tick <strong>"Also share tab audio"</strong> (zero echo, works on every PC). For the Spotify Desktop app, click <strong>Capture Windows System Audio</strong>.
+          </p>
+        </div>
+      </article>
+
+      <!-- 2D Acoustic Room Map -->
       <article class="panel">
         <div class="panel-header">
           <h2 class="panel-title">2D Acoustic Room Map</h2>
