@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sonora Local — Multi-Speaker Surround Studio</title>
+  <meta name="description" content="100% offline spatial surround sound host for Windows speakers, Bluetooth speakers, and Android phones over local Wi-Fi." />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/css/studio.css" />
+</head>
+<body>
+  <header class="studio-header">
+    <div class="brand">
+      <div class="brand-mark">SN</div>
+      <div>
+        <h1>SONORA LOCAL</h1>
+        <div class="brand-sub">
+          <span id="connStatus">CONNECTING...</span> · LAN <span id="lanReadout">detecting...</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="transport-bar">
+      <select id="sourceSelect" class="select-input" aria-label="Audio Source">
+        <option value="wasapi_loopback">Windows System Audio (WASAPI Loopback)</option>
+        <option value="demo_spatial">Built-in Spatial Demo Track</option>
+        <option value="calibration">Sync Calibration Pulse (Click + Sub)</option>
+      </select>
+
+      <button id="playBtn" class="btn btn-primary">Start Surround</button>
+      <button id="sweepBtn" class="btn" title="Play a chime on each speaker in order">Sweep Test</button>
+
+      <div class="master-fader">
+        <label for="masterVol">Master</label>
+        <input id="masterVol" type="range" min="0" max="150" value="85" style="width:92px" />
+        <span id="masterVolVal" class="mono" style="font-size:12px;min-width:34px">85%</span>
+      </div>
+
+      <button id="openQrBtn" class="btn btn-active">Connect Phone / TV</button>
+    </div>
+  </header>
+
+  <main class="studio-main">
+    <!-- Left Stage: 2D Acoustic Room Map + Spatial Motion -->
+    <section class="stage-column">
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">2D Acoustic Room Map</h2>
+          <span id="sourceName" class="speaker-meta">Built-in Spatial Demo Synth</span>
+        </div>
+        <div class="panel-body">
+          <div class="room-canvas-wrap">
+            <canvas id="roomCanvas"></canvas>
+            <div class="room-legend">
+              <span>DRAG SPEAKERS TO MATCH YOUR ROOM</span>
+              <span>DRAG AMBER ORB TO STEER SOUND</span>
+            </div>
+          </div>
+
+          <div class="segmented" role="group" aria-label="Spatial Motion Modes">
+            <button class="btn btn-sm" data-orbit="manual">Manual Position</button>
+            <button class="btn btn-sm" data-orbit="orbit_8d">8D Circular Orbit</button>
+            <button class="btn btn-sm" data-orbit="figure_8">Figure-8 Cinema</button>
+            <button class="btn btn-sm" data-orbit="front_back">Front ↔ Rear Sweep</button>
+            <button class="btn btn-sm" data-orbit="wide_pulse">Breathing Pulse</button>
+          </div>
+
+          <div class="motion-controls">
+            <div class="control-group">
+              <div class="control-label">
+                <span>Orbit Speed</span>
+                <span id="orbitSpeedVal" class="mono">0.22 Hz</span>
+              </div>
+              <input id="orbitSpeed" type="range" min="4" max="120" value="22" />
+            </div>
+
+            <div class="control-group">
+              <div class="control-label">
+                <span>5.1 Roles ↔ 2D Map</span>
+                <span id="spatialBlendVal" class="mono">65%</span>
+              </div>
+              <input id="spatialBlend" type="range" min="0" max="100" value="65" />
+            </div>
+
+            <div class="control-group">
+              <div class="control-label">
+                <span>Directional Focus</span>
+                <span id="spatialSharpVal" class="mono">1.8x</span>
+              </div>
+              <input id="spatialSharp" type="range" min="60" max="320" value="180" />
+            </div>
+
+            <div class="control-group">
+              <div class="control-label">
+                <span>Wi-Fi Sync Buffer</span>
+                <span id="bufferMsVal" class="mono">120 ms</span>
+              </div>
+              <input id="bufferMs" type="range" min="60" max="320" step="10" value="120" />
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <!-- Local Windows Outputs (Laptop + Bluetooth + HDMI TV) -->
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Windows Local Outputs (Laptop · Bluetooth · HDMI TV)</h2>
+          <button id="refreshDevicesBtn" class="btn btn-sm">Refresh Devices</button>
+        </div>
+        <div class="panel-body">
+          <div id="localDeviceList"></div>
+          <p class="speaker-meta" style="margin:12px 0 0;line-height:1.5">
+            Pair Bluetooth speakers in Windows Bluetooth Settings, then click <strong>Refresh Devices</strong> and add both your laptop speakers and Bluetooth speaker simultaneously. Use the <strong>Sync Delay Offset</strong> slider to lock Bluetooth latency to 0 ms echo.
+          </p>
+        </div>
+      </article>
+    </section>
+
+    <!-- Right Rack: Active Surround Speakers & Local Room Setups -->
+    <aside class="rack-column">
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Active Surround Speakers</h2>
+          <span id="speakerCount" class="speaker-meta">0 active</span>
+        </div>
+        <div class="panel-body">
+          <div id="speakerList" class="speaker-list"></div>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Saved Room Setups (Local PC)</h2>
+        </div>
+        <div class="panel-body">
+          <div style="display:flex;gap:8px;margin-bottom:10px">
+            <input id="presetNameInput" class="text-input" placeholder="e.g. Living Room 5.1 + JBL" style="flex:1" />
+            <button id="savePresetBtn" class="btn btn-sm btn-primary">Save</button>
+          </div>
+          <div id="presetList"></div>
+        </div>
+      </article>
+    </aside>
+  </main>
+
+  <!-- Offline QR & LAN Connect Modal -->
+  <div id="qrModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="qrTitle">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2 id="qrTitle" class="panel-title">Connect Android Phones, Tablets &amp; TVs (Offline Wi-Fi)</h2>
+        <button id="closeQrBtn" class="btn btn-sm">Close</button>
+      </div>
+      <div class="panel-body" style="text-align:center">
+        <div style="display:flex;justify-content:center;gap:8px;margin-bottom:16px">
+          <button id="qrModeAndroid" class="btn btn-sm btn-active">Android App Link</button>
+          <button id="qrModeWeb" class="btn btn-sm">Browser / Smart TV</button>
+        </div>
+        <div id="qrTargetBox" class="qr-box"></div>
+        <div class="copy-line">
+          <span id="qrUrlText">sonora://join...</span>
+          <button id="copyQrUrlBtn" class="btn btn-sm">Copy</button>
+        </div>
+        <p id="qrHint" class="speaker-meta" style="margin-top:12px;line-height:1.5"></p>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="notice-toast" role="status" aria-live="polite"></div>
+
+  <script src="/js/qr.js"></script>
+  <script src="/js/room_map.js"></script>
+  <script src="/js/studio.js"></script>
+</body>
+</html>

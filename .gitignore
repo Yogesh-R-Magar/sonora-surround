@@ -1,0 +1,17 @@
+# Python / Windows Host
+windows-host/.venv/
+**/__pycache__/
+*.py[cod]
+windows-host/presets.json
+
+# Android Studio / Gradle
+android-app/.gradle/
+android-app/.idea/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

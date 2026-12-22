@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Sonora Speaker — Local Wi-Fi Receiver</title>
+  <meta name="description" content="Turn any phone, tablet, laptop, or Smart TV into a synchronized surround speaker over local Wi-Fi." />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/css/studio.css" />
+</head>
+<body>
+  <main class="speaker-shell">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <div class="brand">
+        <div class="brand-mark">SN</div>
+        <div>
+          <h1 style="font-size:15px">SONORA SPEAKER</h1>
+          <div id="statusText" class="brand-sub">READY TO JOIN LOCAL WI-FI</div>
+        </div>
+      </div>
+      <a href="/" class="btn btn-sm" style="text-decoration:none">Studio</a>
+    </div>
+
+    <!-- Step 1: Join Setup -->
+    <section id="setupPanel" class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">Join Surround Room</h2>
+      </div>
+      <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+        <div>
+          <label class="control-label" for="deviceNameInput">Speaker Name</label>
+          <input id="deviceNameInput" class="text-input" style="width:100%" maxlength="40" />
+        </div>
+
+        <label style="display:flex;align-items:center;gap:10px;cursor:pointer;background:var(--bg-inset);padding:10px 12px;border-radius:8px;border:1px solid var(--border-subtle)">
+          <input id="btToggle" type="checkbox" />
+          <span>
+            <strong style="display:block;font-size:13px">Playing through a Bluetooth Speaker</strong>
+            <span class="speaker-meta">Applies +180 ms Bluetooth latency compensation automatically</span>
+          </span>
+        </label>
+
+        <button id="joinBtn" class="btn btn-primary" style="justify-content:center;padding:12px;font-size:14px">
+          Enable Audio &amp; Join Room
+        </button>
+      </div>
+    </section>
+
+    <!-- Step 2: Live Synced Speaker Console -->
+    <section id="consolePanel" class="panel" style="display:none">
+      <div class="panel-header">
+        <h2 class="panel-title">Live Surround Channel</h2>
+        <button id="disconnectBtn" class="btn btn-sm btn-danger">Leave</button>
+      </div>
+      <div class="panel-body" style="display:flex;flex-direction:column;gap:16px">
+        <div id="vuOrb" class="vu-orb">
+          <div id="roleShort" class="role-short">FL</div>
+          <div id="roleLabel" class="role-label">Front Left</div>
+        </div>
+
+        <div>
+          <label class="control-label" for="myRoleSelect">Surround Channel Role</label>
+          <select id="myRoleSelect" class="select-input" style="width:100%"></select>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>Bluetooth / Sync Offset</span>
+            <span id="myDelayVal" class="mono">0 ms</span>
+          </div>
+          <input id="myDelaySlider" type="range" min="-250" max="450" step="5" value="0" />
+          <div style="display:flex;justify-content:space-between;margin-top:8px">
+            <button id="nudgeMinusBtn" class="btn btn-sm">-5 ms</button>
+            <span class="speaker-meta" style="align-self:center">Adjust if echo is heard</span>
+            <button id="nudgePlusBtn" class="btn btn-sm">+5 ms</button>
+          </div>
+        </div>
+
+        <div class="telemetry-strip">
+          <div class="telemetry-cell">
+            <div class="k">Wi-Fi RTT</div>
+            <div id="rttVal" class="v">-- ms</div>
+          </div>
+          <div class="telemetry-cell">
+            <div class="k">Sync Drift</div>
+            <div id="driftVal" class="v">0 ms</div>
+          </div>
+          <div class="telemetry-cell">
+            <div class="k">Audio</div>
+            <div id="rateVal" class="v">48 kHz</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/js/speaker_client.js"></script>
+</body>
+</html>

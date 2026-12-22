@@ -1,0 +1,10 @@
+{
+  "name": "Sonora Local Surround",
+  "short_name": "Sonora",
+  "description": "100% offline multi-speaker spatial surround sound over local Wi-Fi & Bluetooth",
+  "start_url": "/speaker",
+  "display": "standalone",
+  "background_color": "#0C0D10",
+  "theme_color": "#0C0D10",
+  "orientation": "portrait"
+}
